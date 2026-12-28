@@ -723,6 +723,75 @@ await test('ruta-recalculo', async () => {
   await p.close();
 });
 
+await test('modal-imagen-previa', async () => {
+  const p = await page();
+  await p.locator('#projects').scrollIntoViewIfNeeded();
+  const cards = p.locator('.project-card');
+  assert((await cards.count()) >= 2, 'needs at least 2 project cards');
+
+  // Open first project and wait for its cover image to load
+  await cards.nth(0).click();
+  await p.locator('#project-modal[open]').waitFor({ state: 'visible', timeout: 5000 });
+  const firstSrc = await p.evaluate(() => {
+    const img = document.getElementById('modal-main-image');
+    return new Promise((resolve) => {
+      if (img.complete && img.naturalWidth > 1) return resolve(img.currentSrc || img.src);
+      img.addEventListener('load', () => resolve(img.currentSrc || img.src), { once: true });
+      setTimeout(() => resolve(img.currentSrc || img.src), 4000);
+    });
+  });
+  assert(firstSrc && !firstSrc.startsWith('data:'), `first modal image did not load: ${firstSrc}`);
+
+  // Close modal — stale image must be cleared immediately
+  await p.locator('#close-modal').click();
+  await p.locator('#project-modal[open]').waitFor({ state: 'hidden', timeout: 5000 });
+  const afterClose = await p.evaluate(() => {
+    const img = document.getElementById('modal-main-image');
+    return { src: img.getAttribute('src') || '', opacity: parseFloat(getComputedStyle(img).opacity) };
+  });
+  assert(afterClose.src.startsWith('data:') || afterClose.opacity === 0, `modal kept previous project image after close (src=${afterClose.src}, opacity=${afterClose.opacity})`);
+
+  // Intercept second project's image to simulate network latency (bypass browser memory cache via query/route)
+  const secondData = JSON.parse(await cards.nth(1).getAttribute('data-project'));
+  const secondUrl = secondData.mainImage || secondData.screenshot;
+  let releaseSecond;
+  const secondBlocked = new Promise((r) => { releaseSecond = r; });
+  await p.route('**/*', async (route) => {
+    if (secondUrl && route.request().url().includes(secondUrl.split('?')[0])) {
+      await secondBlocked;
+    }
+    await route.continue();
+  });
+
+  // Open second project while its image is still in-flight
+  await cards.nth(1).click();
+  await p.locator('#project-modal[open]').waitFor({ state: 'visible', timeout: 5000 });
+  await sleep(100);
+
+  const inFlight = await p.evaluate(() => {
+    const img = document.getElementById('modal-main-image');
+    return {
+      src: img.getAttribute('src') || '',
+      opacity: parseFloat(getComputedStyle(img).opacity),
+      complete: img.complete,
+      naturalWidth: img.naturalWidth,
+    };
+  });
+
+  // While new image is still downloading (!complete), img must stay hidden so old bitmap cannot flash
+  assert(inFlight.complete || inFlight.opacity === 0, `modal showed img at opacity=${inFlight.opacity} before new image finished loading`);
+
+  // Release network and confirm the new project image finishes loading cleanly
+  releaseSecond();
+  await p.waitForFunction((expected) => {
+    const img = document.getElementById('modal-main-image');
+    return img && img.complete && img.naturalWidth > 1 && (img.currentSrc || img.src).includes(expected) && parseFloat(getComputedStyle(img).opacity) > 0.9;
+  }, secondUrl.split('?')[0], { timeout: 8000 });
+
+  assert(p.errors.length === 0, `errors: ${p.errors}`);
+  await p.close();
+});
+
 await browser.close();
 stop();
 for (const [n, r] of results) console.log(`${r === 'ok' ? 'ok  ' : 'FAIL'} ${n}${r === 'ok' ? '' : ` - ${r.slice(6)}`}`);
